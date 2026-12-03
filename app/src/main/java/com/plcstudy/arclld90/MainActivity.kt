@@ -109,6 +109,23 @@ class MainActivity : Activity(), ArclClient.Listener {
     private val collectList = ArrayList<String>()
 
     private var userDisconnect = false
+
+    // 수동 조작 (누르는 동안 이동)
+    private var jogCmd: String? = null
+    private lateinit var spJogSpeed: Spinner
+    private lateinit var tvJog: TextView
+    private var jogKind = 0          // 0 없음, 1 전진, 2 후진, 3 좌회전, 4 우회전
+    private var jogWarned = false
+    private val jogSpeeds = intArrayOf(100, 200, 300, 500)          // mm/s
+    private val JOG_REPEAT_MS = 800L
+    private val jogRunnable = object : Runnable {
+        override fun run() {
+            val c = jogCmd ?: return
+            if (client.state != ArclClient.State.CONNECTED) { jogCmd = null; return }
+            client.send(c)
+            main.postDelayed(this, JOG_REPEAT_MS)
+        }
+    }
     private var pollMs = 1000L
     private val pollIntervals = longArrayOf(500, 1000, 2000, 5000)
 
@@ -133,6 +150,11 @@ class MainActivity : Activity(), ArclClient.Listener {
         setConnUi(ArclClient.State.DISCONNECTED)
         selectTab(0)
         if (!prefs.getBoolean("noticeShown", false)) showSafetyNotice()
+    }
+
+    override fun onPause() {
+        stopJog()          // 앱이 가려지면 수동 이동 즉시 정지
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -398,6 +420,27 @@ class MainActivity : Activity(), ArclClient.Listener {
 
     // ---------------- 제어 탭
     private fun buildControlPage(): View {
+        val jog = card("수동 조작 조이스틱")
+        spJogSpeed = Spinner(this)
+        spJogSpeed.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+            jogSpeeds.map { "최대 속도 $it mm/s" })
+        spJogSpeed.setSelection(prefs.getInt("jogIdx", 1).coerceIn(0, jogSpeeds.size - 1))
+        spJogSpeed.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: android.widget.AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                prefs.edit().putInt("jogIdx", pos).apply()
+            }
+            override fun onNothingSelected(p: android.widget.AdapterView<*>?) {}
+        }
+        jog.addView(spJogSpeed, lp(MATCH, dp(48)))
+        tvJog = text("조이스틱을 밀면 이동, 놓으면 정지", 15f, true, cPrimaryDark).apply { gravity = Gravity.CENTER }
+        val joy = JoystickView(this)
+        joy.onChange = { x, y, active -> onJoystick(x, y, active) }
+        jog.addView(joy, lp(MATCH, WRAP).apply { topMargin = dp(8) })
+        jog.addView(tvJog, lp(MATCH, WRAP).apply { topMargin = dp(4) })
+        jog.addView(text("위아래: 전진/후진, 좌우: 제자리 회전. 많이 밀수록 빠릅니다(최대 = 위 속도). " +
+            "누르는 동안 짧은 이동 명령을 반복해서 보내고 손을 떼면 stop 을 보냅니다. " +
+            "통신이 끊겨도 마지막 명령 거리 이상은 움직이지 않습니다.", 13f, false, cSub).apply { setPadding(0, dp(8), 0, 0) })
+
         val goal = card("Goal  (눌러서 이동)")
         goalBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         goalBox.addView(text("접속하면 목록을 자동으로 불러옵니다.", 14f, false, cSub))
@@ -437,7 +480,7 @@ class MainActivity : Activity(), ArclClient.Listener {
         edSay = edit("로봇이 말할 문장 (영문 권장)", "", InputType.TYPE_CLASS_TEXT)
         act.addView(row(edSay.apply { layoutParams = lp(0, WRAP, 2.5f) },
             button("say") { val s = edSay.text.toString().trim(); if (s.isNotEmpty()) cmd("say $s") }))
-        return scrollPage(goal, route, pt, act)
+        return scrollPage(jog, goal, route, pt, act)
     }
 
     // ---------------- 터미널 탭
@@ -582,6 +625,8 @@ class MainActivity : Activity(), ArclClient.Listener {
                 }
                 ArclClient.State.DISCONNECTED -> {
                     main.removeCallbacks(pollRunnable)
+                    jogCmd = null
+                    main.removeCallbacks(jogRunnable)
                     if (!userDisconnect && cbReconnect.isChecked && !isFinishing) {
                         addLog("3초 후 재접속...", Color.parseColor("#FFD54F"))
                         main.postDelayed({
@@ -626,6 +671,64 @@ class MainActivity : Activity(), ArclClient.Listener {
             cmd(c)
             edCmd.setText("")
         }
+    }
+
+    private fun jogMaxSpeed(): Int = jogSpeeds[spJogSpeed.selectedItemPosition.coerceIn(0, jogSpeeds.size - 1)]
+
+    /** 조이스틱 입력 → ARCL 명령. 데드존 안이면 null */
+    private fun onJoystick(x: Float, y: Float, active: Boolean) {
+        if (!active) {
+            jogWarned = false
+            tvJog.text = "조이스틱을 밀면 이동, 놓으면 정지"
+            stopJog()
+            return
+        }
+        if (client.state != ArclClient.State.CONNECTED) {
+            if (!jogWarned) { toast("로봇에 접속되어 있지 않습니다"); jogWarned = true }
+            return
+        }
+        val mag = minOf(1f, Math.hypot(x.toDouble(), y.toDouble()).toFloat())
+        if (mag < 0.25f) {
+            tvJog.text = "정지 (가운데)"
+            if (jogCmd != null) stopJog()
+            return
+        }
+        val level = (mag - 0.25f) / 0.75f                 // 0~1
+        val kind: Int
+        val c: String
+        if (Math.abs(y) >= Math.abs(x)) {
+            val speed = maxOf(50, ((jogMaxSpeed() * (0.2f + 0.8f * level)) / 10f).toInt() * 10)
+            val dist = maxOf(150, (speed * 1.5f).toInt())  // 반복 주기(0.8초) + 여유
+            kind = if (y > 0) 1 else 2
+            c = "doTask move ${if (y > 0) dist else -dist} $speed"
+            tvJog.text = (if (y > 0) "▲ 전진 " else "▼ 후진 ") + "$speed mm/s"
+        } else {
+            val deg = 30 + (30 * level).toInt()   // 0.8초마다 재전송, 그 전에 끝나지 않을 만큼
+            kind = if (x < 0) 3 else 4
+            c = "doTask deltaHeading ${if (x < 0) deg else -deg}"
+            tvJog.text = (if (x < 0) "◀ 좌회전 " else "▶ 우회전 ") + "${deg}°씩"
+        }
+        if (jogCmd == null || kind != jogKind) {
+            jogKind = kind
+            startJog(c)                 // 새로 시작하거나 방향이 바뀌면 즉시 전송
+        } else {
+            jogCmd = c                  // 같은 방향이면 다음 반복 때 속도만 반영
+        }
+    }
+
+    private fun startJog(c: String) {
+        main.removeCallbacks(jogRunnable)
+        jogCmd = c
+        addLog(">> $c  (조이스틱, 반복)", Color.parseColor("#64B5F6"))
+        jogRunnable.run()
+    }
+
+    private fun stopJog() {
+        jogKind = 0
+        if (jogCmd == null) return
+        jogCmd = null
+        main.removeCallbacks(jogRunnable)
+        if (client.send("stop")) addLog(">> stop  (조이스틱 놓음)", Color.parseColor("#64B5F6"))
     }
 
     private fun routeCmd(c: String) {
@@ -691,7 +794,8 @@ class MainActivity : Activity(), ArclClient.Listener {
                 }
                 line.startsWith("Temperature:") -> tvTemp.text = line.substringAfter(":").trim() + " °C"
                 listOf("Arrived at", "Going to", "Docked", "Docking", "Undock", "Stopped", "Stopping",
-                    "Patrolling", "Failed", "Interrupted", "Error", "CommandError").any { line.startsWith(it) } -> {
+                    "Patrolling", "Failed", "Interrupted", "Error", "CommandError",
+                    "Completed doing task", "Doing task").any { line.startsWith(it) } -> {
                     tvLast.text = SimpleDateFormat("HH:mm:ss ", Locale.KOREA).format(Date()) + line
                 }
             }

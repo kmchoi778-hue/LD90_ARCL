@@ -35,7 +35,7 @@
 |---|---|
 | **상태** | 접속 설정(IP·포트·비밀번호, 자동 재접속, 조회 주기) / 상태, 상세, 배터리, 위치(x,y,θ), 위치추정 점수, 온도, 도킹, 최근 이벤트 |
 | **맵** | 위치 궤적. 두 손가락 확대·축소, 드래그 이동, 두 번 탭 전체 보기, 로봇 따라가기 |
-| **제어** | Goal 버튼 눌러 이동(확인 창), Route 반복/1회 순회, 좌표 이동(gotoPoint), 도킹/언도킹, 주행거리, 고장 조회, say |
+| **제어** | **수동 조작 조이스틱**(위아래 전진/후진, 좌우 회전, 미는 만큼 속도, 놓으면 정지), Goal 버튼 눌러 이동(확인 창), Route 반복/1회 순회, 좌표 이동(gotoPoint), 도킹/언도킹, 주행거리, 고장 조회, say |
 | **터미널** | 통신 로그, ARCL 명령 직접 입력, 로그 공유(카톡·메일) |
 
 - 화면 아래 **정지(stop)** 버튼은 어느 탭에서나 항상 보입니다.
@@ -60,6 +60,7 @@ PC에서 가상 서버(`LD90_ARCL_SimServer.exe` 또는 `python arcl_sim.py`)를
 app/src/main/java/com/plcstudy/arclld90/
   ArclClient.kt     ARCL 텔넷 접속·로그인·송수신
   TrackMapView.kt   위치 궤적 맵 (확대/축소/이동)
+  JoystickView.kt   수동 조작 조이스틱
   MainActivity.kt   화면 구성과 동작 (상태/맵/제어/터미널 탭)
 .github/workflows/build-apk.yml   GitHub Actions 자동 빌드
 ```
